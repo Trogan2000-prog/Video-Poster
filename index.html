@@ -11,15 +11,5 @@
     <a href="terms.html">Terms of Service</a> |
     <a href="videopost.py">Download videopost.py</a>
   </p>
-
-  <h2>Source code</h2>
-  <pre id="code">Loading...</pre>
-
-  <script>
-    fetch("videopost.py")
-      .then(r => r.text())
-      .then(t => { document.getElementById("code").textContent = t; })
-      .catch(() => { document.getElementById("code").textContent = "Could not load videopost.py"; });
-  </script>
 </body>
 </html>
