@@ -1,8 +1,25 @@
 <!DOCTYPE html>
 <html>
-<head><title>Video Poster</title></head>
+<head>
+  <meta charset="utf-8">
+  <title>Video Poster</title>
+</head>
 <body>
   <h1>Video Poster</h1>
-  <p><a href="privacy.html">Privacy Policy</a> | <a href="terms.html">Terms of Service</a></p>
+  <p>
+    <a href="privacy.html">Privacy Policy</a> |
+    <a href="terms.html">Terms of Service</a> |
+    <a href="videopost.py">Download videopost.py</a>
+  </p>
+
+  <h2>Source code</h2>
+  <pre id="code">Loading...</pre>
+
+  <script>
+    fetch("videopost.py")
+      .then(r => r.text())
+      .then(t => { document.getElementById("code").textContent = t; })
+      .catch(() => { document.getElementById("code").textContent = "Could not load videopost.py"; });
+  </script>
 </body>
 </html>
