@@ -1,15 +1,52 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Video Poster</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SocialPost - Desktop App</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; line-height: 1.6; color: #222; }
+    h1 { margin-bottom: 4px; }
+    .nav a { margin-right: 14px; }
+    code { background: #f2f2f2; padding: 2px 5px; border-radius: 3px; }
+  </style>
 </head>
 <body>
-  <h1>Video Poster</h1>
-  <p>
-    <a href="privacy.html">Privacy Policy</a> |
-    <a href="terms.html">Terms of Service</a> |
-    <a href="videopost.py">Download videopost.py</a>
+  <h1>SocialPost</h1>
+  <p class="nav">
+    <a href="privacy.html">Privacy Policy</a>
+    <a href="terms.html">Terms of Service</a>
   </p>
+
+  <p>
+    This is the official page for <strong>SocialPost</strong>, a desktop app that lets a creator
+    post one video or image to YouTube, TikTok, Instagram and Facebook from a single window.
+  </p>
+
+  <h2>How it works</h2>
+  <p>
+    SocialPost runs <strong>locally on your own PC</strong>. There is no website to log into and
+    no online service. You run the Python file together with your own settings file
+    (<code>socialpost.env</code>), and everything happens on your computer. Your logins and keys
+    stay in that file on your PC and are only sent to the platforms you post to
+    (YouTube, TikTok, Instagram, Facebook).
+  </p>
+
+  <h2>Download</h2>
+  <p>
+    The raw source code is provided so you can read and check exactly what the app does before
+    you run it.
+  </p>
+  <ul>
+    <li><a href="socialpost.py" download>socialpost.py</a> - the app (open it in any text editor to review the code)</li>
+    <li><a href="socialpost.env.template" download>socialpost.env.template</a> - blank settings file; rename it to <code>socialpost.env</code> and fill in your own keys</li>
+  </ul>
+
+  <h2>Setup</h2>
+  <ol>
+    <li>Install Python, then run: <code>pip install requests python-dotenv pillow</code></li>
+    <li>Put <code>socialpost.py</code> and <code>socialpost.env</code> in the same folder.</li>
+    <li>Run <code>python socialpost.py</code>.</li>
+  </ol>
 </body>
 </html>
