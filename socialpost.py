@@ -1,7 +1,7 @@
 """
 SocialPost - post one video OR one image from a single window.
 
-  Video -> YouTube, TikTok, Instagram (Reel/Story), Facebook Page (Reel/Story)
+  Video -> YouTube, TikTok, Instagram + Facebook Page (as a Post, a Story, or both)
   Image -> Instagram Story + Facebook Page Story
 
 Pick a file from the "to be posted" folder (or press Browse for any file).
@@ -21,17 +21,30 @@ Schedule: "Schedule this post..." saves everything (file, platforms, titles, tag
 schedule.json next to the program. SocialPost sends each post when it is due, so it has to
 be open at that time. Closed or asleep when a post was due? It asks what to do next time.
 
-Instagram/Facebook login: the lights show how many days are left. SocialPost tries to renew
-the login by itself and, if Meta won't, "Refresh login" does it in about 20 seconds.
+Logins are automatic. Put each platform's app keys in socialpost.env (Meta: FACEBOOK_APP_ID +
+FACEBOOK_APP_SECRET, TikTok: TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET, YouTube: YOUTUBE_CLIENT_ID +
+YOUTUBE_CLIENT_SECRET). When SocialPost starts (and every 6 hours, and on "Recheck logins") it
+looks at each platform: no login yet, a login that expired, or one that ends soon -> it opens
+your browser, you approve it, and the new tokens are saved in the env file. Add a platform's
+keys later and press "Recheck logins" (or restart) and it sets that one up too.
+Needed once in each developer portal - Meta: the "Facebook Login" product and the redirect
+address http://localhost:8765/ ; TikTok: Desktop Redirect URI exactly http://localhost:8080/ ;
+YouTube: an OAuth client of type "Desktop app".
+
+Instagram / Facebook video: "Post as" is Post (with the description - Instagram publishes
+videos as Reels), Story only (no description) or Both (a Post and a Story).
 
 Needs:  pip install requests python-dotenv pillow
         pip install google-api-python-client google-auth-oauthlib   (YouTube only)
         pip install imageio-ffmpeg                                  (optional, test video)
 """
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
+import string
 import sys
 import shutil
 import subprocess
@@ -40,9 +53,12 @@ import time
 import threading
 import uuid
 import tkinter as tk
+import webbrowser
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
+from urllib.parse import urlencode, urlparse, parse_qs
 
 import requests
 from dotenv import load_dotenv, set_key
@@ -87,7 +103,7 @@ ENV_KEYS = [
 
 
 def reload_env():
-    """Re-read the env file(s), so edits (or a fresh get_instagram_token.py run) apply
+    """Re-read the env file(s), so edits (or a fresh login) apply
     without restarting the program."""
     global ENV_FILES, ENV_PATH
     ENV_FILES = [p for p in ENV_CANDIDATES if p.exists()]
@@ -416,22 +432,23 @@ def fb_token():
 
 
 def platform_status():
-    """{platform: (ready, [env names that are empty])}. A platform with no keys set up
-    cannot be ticked."""
+    """{platform: (ready, [env names YOU still have to add])}. ready = it can post right now.
+    ready False with an empty list = the keys are there and the login is still to come
+    (SocialPost does that by itself)."""
     def empty(*names):
         return [n for n in names if not env(n)]
 
-    # YouTube: client id + secret, unless a saved login (youtube_token.json) already exists.
+    # YouTube: client id + secret (or a saved login, youtube_token.json).
     yt_missing = empty("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET")
     yt_ok = not yt_missing or (BASE_DIR / "youtube_token.json").exists()
     # TikTok: an access token, or a refresh token together with the app key + secret.
-    tt_missing = empty("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET",
-                       "TIKTOK_ACCESS_TOKEN", "TIKTOK_REFRESH_TOKEN")
     tt_ok = bool(env("TIKTOK_ACCESS_TOKEN")) or not empty(
         "TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN")
+    tt_missing = [] if tt_ok else empty("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET")
     # Instagram / Facebook: the Instagram login (Facebook rides along when its Page id is set).
-    ig_missing = empty("INSTAGRAM_ACCESS_TOKEN", "INSTAGRAM_USER_ID")
-    return {"yt": (yt_ok, yt_missing), "tt": (tt_ok, tt_missing), "ig": (not ig_missing, ig_missing)}
+    ig_ok = not empty("INSTAGRAM_ACCESS_TOKEN", "INSTAGRAM_USER_ID")
+    ig_missing = [] if ig_ok else empty("FACEBOOK_APP_ID", "FACEBOOK_APP_SECRET")
+    return {"yt": (yt_ok, [] if yt_ok else yt_missing), "tt": (tt_ok, tt_missing), "ig": (ig_ok, ig_missing)}
 
 
 # --------------------------------------------------------------------------
@@ -524,42 +541,59 @@ def open_folder(path):
 # --------------------------------------------------------------------------
 # VIDEO uploaders. Each takes (path, data, log) and raises on failure.
 # --------------------------------------------------------------------------
-def _upload_youtube_video(video_path, data, log):
+YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+def youtube_credentials(log, interactive=True, force=False):
+    """The YouTube login: the saved one (renewed if needed). If there is none that works and
+    interactive=True, the browser opens to log in. interactive=False returns None when there is
+    no saved login, and lets Google's RefreshError through when the saved login was refused.
+    force=True always logs in again."""
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
+
+    token_file = BASE_DIR / "youtube_token.json"
+    creds = None
+    if token_file.exists() and not force:
+        creds = Credentials.from_authorized_user_file(str(token_file), YT_SCOPES)
+    if creds and creds.valid:
+        return creds
+    if creds and creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            token_file.write_text(creds.to_json())
+            return creds
+        except RefreshError:
+            if not interactive:
+                raise
+            log("YouTube: Google no longer accepts the saved login - logging in again...")
+    if not interactive:
+        return None
+    client_id, client_secret = env("YOUTUBE_CLIENT_ID"), env("YOUTUBE_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        raise RuntimeError("YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET missing in socialpost.env")
+    flow = InstalledAppFlow.from_client_config(
+        {"installed": {"client_id": client_id, "client_secret": client_secret,
+                       "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                       "token_uri": "https://oauth2.googleapis.com/token",
+                       "redirect_uris": ["http://localhost"]}},
+        YT_SCOPES)
+    log("YouTube: opening your browser to log in...")
+    try:
+        creds = flow.run_local_server(port=0, timeout_seconds=300)
+    except TypeError:   # an older google-auth-oauthlib has no timeout option
+        creds = flow.run_local_server(port=0)
+    token_file.write_text(creds.to_json())
+    return creds
+
+
+def _upload_youtube_video(video_path, data, log):
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
 
-    scopes = ["https://www.googleapis.com/auth/youtube.upload"]
-    token_file = BASE_DIR / "youtube_token.json"
-
-    creds = None
-    if token_file.exists():
-        creds = Credentials.from_authorized_user_file(str(token_file), scopes)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            client_id = env("YOUTUBE_CLIENT_ID")
-            client_secret = env("YOUTUBE_CLIENT_SECRET")
-            if not (client_id and client_secret):
-                raise RuntimeError("YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET missing in socialpost.env")
-            flow = InstalledAppFlow.from_client_config(
-                {
-                    "installed": {
-                        "client_id": client_id,
-                        "client_secret": client_secret,
-                        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                        "redirect_uris": ["http://localhost"],
-                    }
-                },
-                scopes,
-            )
-            creds = flow.run_local_server(port=0)
-        token_file.write_text(creds.to_json())
-
+    creds = youtube_credentials(log)
     youtube = build("youtube", "v3", credentials=creds)
     tags, left_out = fit_tag_list(parse_tags(data["yt_tags"]))  # never over YouTube's real limit
     if left_out:
@@ -647,36 +681,37 @@ def upload_youtube(video_path, data, log):
             Path(thumb).unlink(missing_ok=True)
 
 
-def _tiktok_refresh_token():
+def tiktok_refresh():
+    """Ask TikTok for a fresh access token with the saved refresh token. Returns TikTok's reply
+    (it has access_token, refresh_expires_in, ...) or None when the login is refused or there
+    is nothing to refresh. Network problems raise."""
     refresh = env("TIKTOK_REFRESH_TOKEN")
     key, secret = env("TIKTOK_CLIENT_KEY"), env("TIKTOK_CLIENT_SECRET")
     if not (refresh and key and secret):
         return None
-    r = requests.post(
+    j = requests.post(
         "https://open.tiktokapis.com/v2/oauth/token/",
-        data={
-            "client_key": key,
-            "client_secret": secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-        },
+        data={"client_key": key, "client_secret": secret,
+              "grant_type": "refresh_token", "refresh_token": refresh},
         timeout=30,
-    )
-    j = r.json()
+    ).json()
     if "access_token" not in j:
         return None
-    ENV_PATH.touch(exist_ok=True)
-    set_key(str(ENV_PATH), "TIKTOK_ACCESS_TOKEN", j["access_token"])
+    _save_env("TIKTOK_ACCESS_TOKEN", j["access_token"])
     if j.get("refresh_token"):
-        set_key(str(ENV_PATH), "TIKTOK_REFRESH_TOKEN", j["refresh_token"])
-    os.environ["TIKTOK_ACCESS_TOKEN"] = j["access_token"]
-    return j["access_token"]
+        _save_env("TIKTOK_REFRESH_TOKEN", j["refresh_token"])
+    return j
+
+
+def _tiktok_refresh_token():
+    j = tiktok_refresh()
+    return j["access_token"] if j else None
 
 
 def upload_tiktok(video_path, data, log):
     token = _tiktok_refresh_token() or env("TIKTOK_ACCESS_TOKEN")
     if not token:
-        raise RuntimeError("TIKTOK_ACCESS_TOKEN missing in socialpost.env")
+        raise RuntimeError("TIKTOK_ACCESS_TOKEN missing in socialpost.env - press 'Recheck logins'")
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json; charset=UTF-8",
@@ -829,7 +864,7 @@ def upload_facebook(video_path, data, log):
     ver = graph_ver()
     if not (token and page_id):
         raise RuntimeError(
-            "FACEBOOK_PAGE_ID missing in socialpost.env - run get_instagram_token.py again")
+            "FACEBOOK_PAGE_ID missing in socialpost.env - press 'Recheck logins'")
 
     story = data.get("ig_type") == "STORIES"
     edge = "video_stories" if story else "video_reels"
@@ -904,7 +939,7 @@ def upload_unpublished_photo(image_path):
     page_id, token, ver = env("FACEBOOK_PAGE_ID"), fb_token(), graph_ver()
     if not (page_id and token):
         raise RuntimeError("FACEBOOK_PAGE_ID / token missing in socialpost.env "
-                           "- run get_instagram_token.py again")
+                           "- press 'Recheck logins'")
     with open(image_path, "rb") as f:
         r = requests.post(
             f"https://graph.facebook.com/{ver}/{page_id}/photos",
@@ -1028,7 +1063,7 @@ def _days_text(days):
 
 def token_info(token):
     """What Meta says about a token: {'valid': bool, 'expires': datetime or None (= never)}.
-    Needs FACEBOOK_APP_ID + FACEBOOK_APP_SECRET (get_instagram_token saves them), else None."""
+    Needs FACEBOOK_APP_ID + FACEBOOK_APP_SECRET (the login saves them), else None."""
     app_id, secret = env("FACEBOOK_APP_ID"), env("FACEBOOK_APP_SECRET")
     if not (app_id and secret and token):
         return None
@@ -1079,7 +1114,7 @@ def try_renew_login(log):
             return "renewed"
         until = before["expires"].strftime("%d/%m/%Y") if before and before["expires"] else "soon"
         log(f"Login renewal: Meta did not extend the login (it still ends {until}). "
-            "Press 'Refresh login' before then - it takes about 20 seconds.")
+            "SocialPost will open a browser login a week before that.")
         return "same"
     except Exception as e:  # noqa: BLE001
         log(f"Login renewal failed: {e}")
@@ -1088,6 +1123,7 @@ def try_renew_login(log):
 
 def check_instagram():
     global LOGIN_EXPIRES
+    LOGIN_EXPIRES = None
     token, uid = env("INSTAGRAM_ACCESS_TOKEN"), env("INSTAGRAM_USER_ID")
     if not (token and uid):
         return ("bad", "Keys missing", "Instagram: INSTAGRAM_ACCESS_TOKEN / INSTAGRAM_USER_ID are empty.")
@@ -1099,9 +1135,8 @@ def check_instagram():
     err = j.get("error")
     if err:
         if err.get("code") == 190:
-            return ("bad", "Login expired", "Instagram: the login expired. Press 'Refresh login'.")
+            return ("bad", "Login expired", "Instagram: the login expired.")
         return ("bad", "Instagram error", f"Instagram: {err.get('message', 'unknown error')}")
-    LOGIN_EXPIRES = None
     try:
         info = token_info(token)
     except Exception:  # noqa: BLE001
@@ -1112,7 +1147,7 @@ def check_instagram():
         until = info["expires"].strftime("%d/%m/%Y")
         if days <= 2:
             return ("bad", f"Ends in {_days_text(max(days, 0))}",
-                    f"Instagram/Facebook login ends {until}. Press 'Refresh login'.")
+                    f"Instagram/Facebook login ends {until}.")
         if days <= RENEW_WITHIN_DAYS:
             return ("warn", f"{_days_text(days)} left", f"Instagram/Facebook login ends {until}.")
         return ("ok", f"Logged in - {_days_text(days)} left", "")
@@ -1122,7 +1157,7 @@ def check_instagram():
 def check_facebook():
     page_id, token = env("FACEBOOK_PAGE_ID"), fb_token()
     if not (page_id and token):
-        return ("bad", "Keys missing", "Facebook: FACEBOOK_PAGE_ID is empty. Press 'Refresh login'.")
+        return ("bad", "Keys missing", "Facebook: FACEBOOK_PAGE_ID is empty.")
     try:
         j = requests.get(f"https://graph.facebook.com/{graph_ver()}/{page_id}",
                          params={"fields": "name", "access_token": token}, timeout=20).json()
@@ -1131,12 +1166,253 @@ def check_facebook():
     err = j.get("error")
     if err:
         if err.get("code") == 190:
-            return ("bad", "Login expired", "Facebook: the login expired. Press 'Refresh login'.")
+            return ("bad", "Login expired", "Facebook: the login expired.")
         return ("warn", "Facebook problem", f"Facebook: {err.get('message', 'unknown error')}")
     return ("ok", "Logged in", "")
 
 
-STATUS_COLORS = {"ok": "#2EA043", "warn": "#E6A100", "bad": "#CC0000", "wait": "#9A9A9A"}
+# --------------------------------------------------------------------------
+# Meta (Facebook + Instagram) login - first set-up and renewal in one. It opens your
+# browser, catches the answer on http://localhost:8765/ and saves the tokens in the env file.
+# In your Meta app (developers.facebook.com) the "Facebook Login" product must be added and
+# http://localhost:8765/ listed under Valid OAuth Redirect URIs.
+# --------------------------------------------------------------------------
+META_PORT = 8765
+META_REDIRECT = f"http://localhost:{META_PORT}/"
+META_SCOPES = [
+    "instagram_basic", "instagram_content_publish", "pages_show_list",
+    "pages_read_engagement", "pages_manage_posts", "business_management",
+]
+
+
+def meta_get(path, **params):
+    r = requests.get(f"https://graph.facebook.com/{graph_ver()}/{path}", params=params, timeout=30).json()
+    if "error" in r:
+        raise RuntimeError(r["error"].get("message", str(r["error"])))
+    return r
+
+
+def oauth_wait_for_code(auth_url, state, log, port, service, timeout=300):
+    """Open a login page in the browser and catch the answer on http://localhost:<port>/ ."""
+    result = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            q = parse_qs(urlparse(self.path).query)
+            result.update({k: v[0] for k, v in q.items()})
+            ok = "code" in result and result.get("state") == state
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                ("<html><body style='font-family:Tahoma;padding:40px'>"
+                 + ("<h2>Logged in.</h2><p>You can close this tab and go back to SocialPost.</p>"
+                    if ok else "<h2>Login failed.</h2><p>Go back to SocialPost for details.</p>")
+                 + "</body></html>").encode())
+
+        def log_message(self, *_):
+            pass
+
+    try:
+        server = HTTPServer(("localhost", port), Handler)
+    except OSError as e:
+        raise RuntimeError(f"Could not listen on port {port} ({e}). Is another login still open, "
+                           "or another program using that port?")
+    server.timeout = 1
+    log(f"Opening {service} in your browser - approve the login there...")
+    webbrowser.open(auth_url)
+    deadline = time.time() + timeout
+    try:
+        while not result and time.time() < deadline:   # a stray request (no answer in it) is ignored
+            server.handle_request()
+    finally:
+        server.server_close()
+    if "error" in result:
+        raise RuntimeError(f"Login was cancelled or denied: {result.get('error_description', result['error'])}")
+    if result.get("state") != state or "code" not in result:
+        raise RuntimeError("Login timed out or the answer did not match. Try again.")
+    return result["code"]
+
+
+def meta_wait_for_code(auth_url, state, log, timeout=300):
+    return oauth_wait_for_code(auth_url, state, log, META_PORT, "Facebook", timeout)
+
+
+def run_meta_login(app_id, secret, get_code, choose_page, log):
+    """The whole login. get_code(auth_url, state) -> the code from Facebook;
+    choose_page(list of pages) -> the page to use (only asked when it can't be worked out).
+    Saves INSTAGRAM_ACCESS_TOKEN, INSTAGRAM_USER_ID, FACEBOOK_PAGE_ID, FACEBOOK_PAGE_TOKEN."""
+    state = secrets.token_urlsafe(16)
+    auth_url = f"https://www.facebook.com/{graph_ver()}/dialog/oauth?" + urlencode({
+        "client_id": app_id, "redirect_uri": META_REDIRECT, "scope": ",".join(META_SCOPES),
+        "response_type": "code", "state": state})
+    code = get_code(auth_url, state)
+
+    # code -> short-lived token -> long-lived token (about 60 days)
+    short = meta_get("oauth/access_token", client_id=app_id, client_secret=secret,
+                     redirect_uri=META_REDIRECT, code=code)["access_token"]
+    long_token = meta_get("oauth/access_token", grant_type="fb_exchange_token", client_id=app_id,
+                          client_secret=secret, fb_exchange_token=short)["access_token"]
+    log("Instagram / Facebook: got a long-lived login token.")
+
+    pages = meta_get("me/accounts", access_token=long_token, limit=100,
+                     fields="id,name,access_token,instagram_business_account{id,username}").get("data", [])
+    if not pages:
+        raise RuntimeError("No Facebook Pages found for this login. Make sure you ticked your Page "
+                           "in the login dialog and that you are an admin of it.")
+    linked = [p for p in pages if p.get("instagram_business_account")]
+    if not linked:
+        raise RuntimeError(f"None of your Pages ({', '.join(p['name'] for p in pages)}) has an Instagram "
+                           "professional account linked. Link it in Instagram: Settings > Account type "
+                           "and tools, or in the Page's Linked accounts settings.")
+    saved = env("FACEBOOK_PAGE_ID")   # the Page used last time is reused without asking
+    page = (linked[0] if len(linked) == 1
+            else next((p for p in linked if p["id"] == saved), None) or choose_page(linked))
+    ig = page["instagram_business_account"]
+
+    _save_env("INSTAGRAM_ACCESS_TOKEN", long_token)
+    _save_env("INSTAGRAM_USER_ID", ig["id"])
+    _save_env("FACEBOOK_PAGE_ID", page["id"])
+    _save_env("FACEBOOK_PAGE_TOKEN", page["access_token"])
+
+    proof = meta_get(ig["id"], fields="username", access_token=long_token)   # the saved keys work
+    return {"page": page["name"], "page_id": page["id"],
+            "instagram": proof.get("username") or ig.get("username") or "?"}
+
+
+# --------------------------------------------------------------------------
+# TikTok login - first set-up and renewal. In the TikTok developer portal the Desktop
+# Redirect URI must be EXACTLY  http://localhost:8080/  and your app needs the Login Kit
+# and Content Posting API products.
+# --------------------------------------------------------------------------
+TIKTOK_PORT = 8080
+TIKTOK_REDIRECT = f"http://localhost:{TIKTOK_PORT}/"
+TIKTOK_SCOPES = "user.info.basic,video.upload,video.publish"
+
+
+def run_tiktok_login(key, secret, get_code, log):
+    """The whole TikTok login. get_code(auth_url, state) -> the code from TikTok. Saves
+    TIKTOK_ACCESS_TOKEN and TIKTOK_REFRESH_TOKEN and returns {'scope': what TikTok granted}."""
+    # PKCE (TikTok requires it for desktop apps). TikTok wants the challenge as HEX.
+    alphabet = string.ascii_letters + string.digits + "-._~"
+    verifier = "".join(secrets.choice(alphabet) for _ in range(64))
+    challenge = hashlib.sha256(verifier.encode()).hexdigest()
+    state = secrets.token_urlsafe(16)
+    auth_url = "https://www.tiktok.com/v2/auth/authorize/?" + urlencode({
+        "client_key": key, "scope": TIKTOK_SCOPES, "response_type": "code",
+        "redirect_uri": TIKTOK_REDIRECT, "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    code = get_code(auth_url, state)
+    r = requests.post(
+        "https://open.tiktokapis.com/v2/oauth/token/",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data={"client_key": key, "client_secret": secret, "code": code,
+              "grant_type": "authorization_code", "redirect_uri": TIKTOK_REDIRECT,
+              "code_verifier": verifier},
+        timeout=30).json()
+    if "access_token" not in r:
+        raise RuntimeError(f"TikTok refused the token request: {r.get('error_description') or r}")
+    _save_env("TIKTOK_ACCESS_TOKEN", r["access_token"])
+    _save_env("TIKTOK_REFRESH_TOKEN", r.get("refresh_token", ""))
+    return {"scope": r.get("scope", "")}
+
+
+# --------------------------------------------------------------------------
+# Automatic logins. For each platform, "state" says whether it is logged in, and whether a
+# (browser) login is needed right now: none saved yet, expired, or ending soon. A state is a
+# dict: level (ok/warn/bad/off), text (short, for the light), detail (for the log),
+# login (True = log in now) and reason (why).
+# --------------------------------------------------------------------------
+META_BROWSER_DAYS = 7        # browser login for Instagram/Facebook when this few days are left
+TIKTOK_RELOGIN_DAYS = 14     # same for TikTok
+LOGIN_RETRY_HOURS = 12       # after a login was tried, don't open the browser again for this long
+
+
+def meta_state(log):
+    have_keys = bool(env("FACEBOOK_APP_ID") and env("FACEBOOK_APP_SECRET"))
+    if not all(env(k) for k in ("INSTAGRAM_ACCESS_TOKEN", "INSTAGRAM_USER_ID", "FACEBOOK_PAGE_ID")):
+        if have_keys:
+            both = {"level": "warn", "text": "Login needed"}
+            return dict(both, login=True, reason="no login saved yet", fb=dict(both))
+        off = {"level": "off", "text": "Keys missing"}
+        return dict(off, detail="Instagram / Facebook: add FACEBOOK_APP_ID and FACEBOOK_APP_SECRET to the "
+                                "env file (then 'Recheck logins') and it logs in by itself.", fb=dict(off))
+    level, text, detail = check_instagram()
+    fb_level, fb_text, fb_detail = check_facebook()
+    st = {"level": level, "text": text, "detail": detail,
+          "fb": {"level": fb_level, "text": fb_text, "detail": fb_detail}}
+    if text == "Login expired" or fb_text == "Login expired":
+        return dict(st, login=have_keys, reason="the saved login expired")
+    if LOGIN_EXPIRES:
+        if days_until(LOGIN_EXPIRES) <= RENEW_WITHIN_DAYS and try_renew_login(log) == "renewed":
+            level, text, detail = check_instagram()   # look again with the renewed login
+            st.update(level=level, text=text, detail=detail)
+        if LOGIN_EXPIRES and have_keys and days_until(LOGIN_EXPIRES) <= META_BROWSER_DAYS:
+            st.update(login=True, reason=f"the login ends in {_days_text(days_until(LOGIN_EXPIRES))}")
+    return st
+
+
+def tiktok_state(log):
+    have_keys = bool(env("TIKTOK_CLIENT_KEY") and env("TIKTOK_CLIENT_SECRET"))
+    access, refresh = env("TIKTOK_ACCESS_TOKEN"), env("TIKTOK_REFRESH_TOKEN")
+    if not (access or refresh):
+        if have_keys:
+            return {"level": "warn", "text": "Login needed", "login": True, "reason": "no login saved yet"}
+        return {"level": "off", "text": "Keys missing",
+                "detail": "TikTok: add TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET to the env file "
+                          "(then 'Recheck logins') and it logs in by itself."}
+    if not have_keys:   # cannot check or renew without the keys
+        return {"level": "ok", "text": "Logged in"}
+    if not refresh:     # an access token alone lasts about a day
+        return {"level": "warn", "text": "Login needed", "login": True,
+                "reason": "only a one-day login is saved (no refresh token)"}
+    try:
+        reply = tiktok_refresh()
+    except requests.RequestException:
+        return {"level": "warn", "text": "Could not check", "detail": "TikTok: could not reach TikTok (offline?)."}
+    if reply is None:
+        return {"level": "bad", "text": "Login expired", "login": True,
+                "reason": "TikTok no longer accepts the saved login"}
+    seconds = reply.get("refresh_expires_in")
+    if seconds:
+        days = max(0, math.ceil(int(seconds) / 86400))
+        if days <= TIKTOK_RELOGIN_DAYS:
+            return {"level": "warn", "text": f"{_days_text(days)} left", "login": True,
+                    "detail": f"TikTok login ends in {_days_text(days)}.",
+                    "reason": f"the login ends in {_days_text(days)}"}
+        return {"level": "ok", "text": f"Logged in - {_days_text(days)} left"}
+    return {"level": "ok", "text": "Logged in"}
+
+
+def youtube_state(log):
+    have_keys = bool(env("YOUTUBE_CLIENT_ID") and env("YOUTUBE_CLIENT_SECRET"))
+    if not (BASE_DIR / "youtube_token.json").exists():
+        if have_keys:
+            return {"level": "warn", "text": "Login needed", "login": True, "reason": "no login saved yet"}
+        return {"level": "off", "text": "Keys missing",
+                "detail": "YouTube: add YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET to the env file "
+                          "(then 'Recheck logins') and it logs in by itself."}
+    try:
+        from google.auth.exceptions import RefreshError
+    except ImportError:
+        return {"level": "warn", "text": "Could not check", "detail": "YouTube: the Google libraries are not installed."}
+    try:
+        creds = youtube_credentials(log, interactive=False)
+    except RefreshError:
+        if have_keys:
+            return {"level": "bad", "text": "Login expired", "login": True,
+                    "reason": "Google no longer accepts the saved login (it can expire after 7 days "
+                              "while your Google app is in 'Testing' mode)"}
+        return {"level": "bad", "text": "Login expired",
+                "detail": "YouTube: the saved login expired. Add YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET to log in again."}
+    except Exception as e:  # noqa: BLE001  (offline and the like)
+        return {"level": "warn", "text": "Could not check", "detail": f"YouTube: {e}"}
+    if creds is None:
+        return {"level": "warn", "text": "Login needed", "login": have_keys, "reason": "the saved login is incomplete"}
+    return {"level": "ok", "text": "Logged in"}
+
+
+STATUS_COLORS = {"ok": "#2EA043", "warn": "#E6A100", "bad": "#CC0000", "wait": "#9A9A9A", "off": "#B8B8B8"}
 LIGHT_NAMES = {"ig": "IG:", "fb": "FB:"}
 
 # --------------------------------------------------------------------------
@@ -1147,9 +1423,26 @@ DATA_KEYS = ("yt_title", "yt_desc", "yt_tags", "tt_desc", "ig_desc", "yt_private
              "yt_thumbnail", "yt_category_id", "tt_private", "ig_type")
 
 
+IG_MODES = {"Post": "REELS", "Story": "STORIES", "Both": "BOTH"}   # form choice -> saved value
+IG_CHOICES = {v: k for k, v in IG_MODES.items()}
+
+
+def ig_fb_parts(spec):
+    """What goes to Instagram and to Facebook, as [(name suffix, ig_type)]:
+    a Post (published as a Reel - the API's only way to post a video to the feed), a Story,
+    or both. Images are always a Story."""
+    mode = spec.get("ig_type") or "REELS"
+    if spec.get("kind") == "image" or mode == "STORIES":
+        return [("", "STORIES")]
+    if mode == "BOTH":
+        return [("", "REELS"), (" story", "STORIES")]
+    return [("", "REELS")]
+
+
 def post_targets(spec):
-    """Platform names this post goes to, in the order they are shown. Platforms in
-    spec['skip'] already went out on an earlier try, so they are left out."""
+    """Platform names this post goes to, in the order they are shown, e.g. 'Instagram',
+    'Instagram story'. Names in spec['skip'] already went out on an earlier try, so they
+    are left out."""
     names = []
     if spec["kind"] == "video":
         if spec.get("yt"):
@@ -1157,16 +1450,18 @@ def post_targets(spec):
         if spec.get("tt"):
             names.append("TikTok")
     if spec.get("ig"):
-        names.append("Instagram")
-        if env("FACEBOOK_PAGE_ID"):   # Facebook rides along with Instagram
-            names.append("Facebook")
+        parts = ig_fb_parts(spec)
+        for platform in ("Instagram", "Facebook"):
+            if platform == "Facebook" and not env("FACEBOOK_PAGE_ID"):   # Facebook rides along with Instagram
+                continue
+            names += [platform + suffix for suffix, _kind in parts]
     skip = set(spec.get("skip", []))
     return [n for n in names if n not in skip]
 
 
 def describe_post(spec):
-    """One line per platform, for the confirm box."""
-    story = spec.get("ig_type") == "STORIES"
+    """One line per destination, for the confirm box."""
+    story_only = ig_fb_parts(spec) == [("", "STORIES")]
     lines = []
     for pf in post_targets(spec):
         if pf == "YouTube":
@@ -1175,10 +1470,14 @@ def describe_post(spec):
                          + (", custom thumbnail" if spec.get("yt_thumbnail") else "") + ")")
         elif pf == "TikTok":
             lines.append("TikTok (" + ("private" if spec.get("tt_private") else "public") + ")")
-        elif pf == "Instagram":
-            lines.append(f"Instagram (public {'Story' if story else 'Reel'})")
         else:
-            lines.append(f"Facebook Page (public {'Story' if story else 'Reel'})")
+            platform = "Instagram" if pf.startswith("Instagram") else "Facebook Page"
+            if pf.endswith(" story"):
+                lines.append(f"{platform} story (public, no description)")
+            elif story_only:
+                lines.append(f"{platform} (public Story, no description)")
+            else:
+                lines.append(f"{platform} (public post, with description)")
     if spec.get("ig") and not env("FACEBOOK_PAGE_ID"):
         lines.append("Facebook Page: skipped (FACEBOOK_PAGE_ID not set in socialpost.env)")
     return lines
@@ -1218,8 +1517,12 @@ def build_jobs(spec, log):
             return (name, fn)
 
         def not_set_up(*_args):
-            raise RuntimeError("not set up - missing " + ", ".join(missing))
+            raise RuntimeError("not set up - add " + ", ".join(missing) + " to the env file" if missing
+                               else "not logged in yet - press 'Recheck logins'")
         return (name, not_set_up)
+
+    def as_type(fn, kind):  # run an Instagram/Facebook video uploader as a post (REELS) or a story
+        return lambda path, d, log_: fn(path, dict(d, ig_type=kind), log_)
 
     data = {k: spec.get(k, "") for k in DATA_KEYS}
     data["yt_category_id"] = spec.get("yt_category_id") or "22"
@@ -1239,10 +1542,14 @@ def build_jobs(spec, log):
         if spec.get("tt") and "TikTok" not in skip:
             jobs.append([guard("tt", "TikTok", upload_tiktok)])
         chain = []
-        if spec.get("ig") and fb_ready and "Facebook" not in skip:
-            chain.append(guard("ig", "Facebook", upload_facebook))  # Facebook first, then Instagram
-        if spec.get("ig") and "Instagram" not in skip:
-            chain.append(guard("ig", "Instagram", upload_instagram))
+        if spec.get("ig"):
+            for platform, fn in (("Facebook", upload_facebook), ("Instagram", upload_instagram)):  # Facebook first
+                if platform == "Facebook" and not fb_ready:
+                    continue
+                for suffix, kind in ig_fb_parts(spec):
+                    name = platform + suffix
+                    if name not in skip:
+                        chain.append(guard("ig", name, as_type(fn, kind)))
         if chain:
             jobs.append(chain)
     return data, jobs
@@ -1301,7 +1608,8 @@ LATE_MINUTES = 15                 # a post due longer ago than this asks before 
 WHEN_ISO = "%Y-%m-%dT%H:%M"       # how times are stored
 WHEN_SHOW = "%d/%m/%Y %H:%M"      # how times are shown (20/12/2026 14:30)
 SCHED_PANEL_W = 470               # width of the schedule panel on the right of the window
-PLATFORM_ABBR = {"YouTube": "YT", "TikTok": "TT", "Instagram": "IG", "Facebook": "FB"}
+PLATFORM_ABBR = {"YouTube": "YT", "TikTok": "TT", "Instagram": "IG", "Instagram story": "IGs",
+                 "Facebook": "FB", "Facebook story": "FBs"}
 
 
 def panel_width(screen_w):
@@ -1647,7 +1955,7 @@ class App(tk.Tk):
 
         self.media_kind = None          # "video", "image" or None
         self._preview_img = None
-        self._saved_ig_type = None      # remembers Reel/Story while an image is selected
+        self._saved_ig_type = None      # remembers Post/Story/Both while an image is selected
         self._cleared = False           # True after Clear, so Refresh does not re-pick a file
         self.platform_ready = {k: ok for k, (ok, _m) in platform_status().items()}  # keys present?
         self.schedule = Schedule(SCHEDULE_PATH)  # saved posts (schedule.json)
@@ -1658,7 +1966,8 @@ class App(tk.Tk):
         self._late_asked = set()        # late posts we already asked about
         self._edit_when = None          # time of a scheduled post loaded back for editing
         self._sched_tree = None
-        self._login_proc = None
+        self._login_busy = False        # the logins are being checked / done
+        self._login_tried = {}          # when a browser login was last tried, per platform
         pad = {"padx": 12, "pady": 6}
 
         # XP-style title banner
@@ -1707,12 +2016,23 @@ class App(tk.Tk):
         t = ttk.LabelFrame(self, text="Post to", style="BLUE.TLabelframe")
         t.pack(fill="x", **pad)
         self.yt_on, self.tt_on, self.ig_on = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar()
-        self.chk_yt = ttk.Checkbutton(t, text="YouTube", variable=self.yt_on,
+        yt_cell = ttk.Frame(t)
+        yt_cell.grid(row=0, column=0, sticky="w", padx=(14, 6), pady=8)
+        self.chk_yt = ttk.Checkbutton(yt_cell, text="YouTube", variable=self.yt_on,
                                       style="Toggle.TCheckbutton", command=self.refresh_state)
-        self.chk_yt.grid(row=0, column=0, sticky="w", padx=14, pady=8)
-        self.chk_tt = ttk.Checkbutton(t, text="TikTok", variable=self.tt_on,
+        self.chk_yt.pack(side="left")
+        tt_cell = ttk.Frame(t)
+        tt_cell.grid(row=0, column=1, sticky="w", padx=(14, 6), pady=8)
+        self.chk_tt = ttk.Checkbutton(tt_cell, text="TikTok", variable=self.tt_on,
                                       style="Toggle.TCheckbutton", command=self.refresh_state)
-        self.chk_tt.grid(row=0, column=1, sticky="w", padx=14, pady=8)
+        self.chk_tt.pack(side="left")
+        self.dots, self.dot_tips = {}, {}   # a small light for YouTube and TikTok (hover for the text)
+        for key, parent in (("yt", yt_cell), ("tt", tt_cell)):
+            dot = tk.Canvas(parent, width=16, height=16, bg=XP_BG, highlightthickness=0)
+            oval = dot.create_oval(2, 2, 14, 14, fill=STATUS_COLORS["wait"], outline="#555555")
+            dot.pack(side="left", padx=(8, 0))
+            self.dots[key] = (dot, oval)
+            self.dot_tips[key] = Tip(dot)
         cell = ttk.Frame(t)
         cell.grid(row=0, column=2, sticky="w", padx=14, pady=8)
         self.chk_ig = ttk.Checkbutton(cell, text="Instagram / Facebook", variable=self.ig_on,
@@ -1727,11 +2047,11 @@ class App(tk.Tk):
             lbl = ttk.Label(cell, text=f"{LIGHT_NAMES[key]} Checking...", style="Status.TLabel")
             lbl.pack(side="left")
             self.lights[key] = (dot, oval, lbl)
-        ttk.Button(t, text="Recheck logins", command=self.run_checks).grid(row=0, column=3, padx=14)
-        refresh_btn = ttk.Button(t, text="Refresh login", command=self.refresh_login)
-        refresh_btn.grid(row=0, column=4, padx=(0, 14))
-        refresh_tip = Tip(refresh_btn)
-        refresh_tip.text = "Opens Facebook in your browser to renew the Instagram / Facebook login (about 20 seconds)."
+        self.recheck_btn = ttk.Button(t, text="Recheck logins", command=self.run_checks)
+        self.recheck_btn.grid(row=0, column=3, padx=14)
+        recheck_tip = Tip(self.recheck_btn)
+        recheck_tip.text = ("Re-reads your env file, checks every login and logs in (opening your browser) "
+                            "wherever one is needed - for example after adding a platform's keys.")
 
         # ---- Two columns: YouTube left, TikTok + Instagram/Facebook right --
         cols = ttk.Frame(self)
@@ -1791,8 +2111,8 @@ class App(tk.Tk):
         ttk.Checkbutton(self.tt_frame, text="Make private", variable=self.tt_private).pack(
             anchor="w", padx=6, pady=(0, 6))
 
-        # Instagram / Facebook (video caption + Reel/Story). Images are always
-        # posted as a Story with no caption, so this box is greyed out for them.
+        # Instagram / Facebook (video: post with description, story without, or both). Images
+        # are always posted as a Story with no description, so this box is greyed out for them.
         self.ig_frame = ttk.LabelFrame(right, text="Instagram / Facebook video (same text and video)",
                                        style="IG.TLabelframe")
         self.ig_frame.pack(fill="x")
@@ -1802,9 +2122,12 @@ class App(tk.Tk):
         opt = ttk.Frame(self.ig_frame)
         opt.pack(fill="x", padx=6, pady=(0, 6))
         ttk.Label(opt, text="Post as:", style="Field.TLabel").pack(side="left")
-        self.ig_type = tk.StringVar(value="Reel")
-        ttk.Radiobutton(opt, text="Reel", variable=self.ig_type, value="Reel").pack(side="left", padx=6)
-        ttk.Radiobutton(opt, text="Story (no caption)", variable=self.ig_type, value="Story").pack(side="left", padx=6)
+        self.ig_type = tk.StringVar(value="Post")
+        for text, value in (("Post", "Post"), ("Story only", "Story"), ("Both", "Both")):
+            ttk.Radiobutton(opt, text=text, variable=self.ig_type, value=value).pack(side="left", padx=6)
+        ttk.Label(self.ig_frame, style="Info.TLabel", wraplength=470, justify="left", text=(
+            "Post = with the description above (Instagram publishes videos as Reels). "
+            "Story = no description. Both = a Post and a Story.")).pack(anchor="w", padx=6, pady=(0, 6))
 
         # ---- Send + log -----------------------------------------------------
         btn_row = ttk.Frame(self)
@@ -2122,14 +2445,21 @@ class App(tk.Tk):
 
     # -- platforms that are not set up -------------------------------------
     def update_availability(self, announce=False):
-        """Grey out (and untick) any platform whose keys are missing from the env file."""
+        """Grey out (and untick) any platform that cannot post yet."""
         names = {"yt": "YouTube", "tt": "TikTok", "ig": "Instagram / Facebook"}
         status = platform_status()
         self.platform_ready = {k: ok for k, (ok, _m) in status.items()}
         for key, (ok, missing) in status.items():
-            self.tips[key].text = "" if ok else f"Not set up - missing in {ENV_PATH.name}: " + ", ".join(missing)
-            if announce and not ok:
-                self.log(f"{names[key]}: turned off - missing {', '.join(missing)} in {ENV_PATH.name}.")
+            if ok:
+                note = ""
+            elif missing:
+                note = (f"Not set up - add {', '.join(missing)} to {ENV_PATH.name}, then press "
+                        "'Recheck logins' and it logs in by itself.")
+            else:
+                note = "Not logged in yet - press 'Recheck logins' (it opens your browser)."
+            self.tips[key].text = note
+            if announce and note:
+                self.log(f"{names[key]}: turned off - {note[0].lower() + note[1:]}")
         self.refresh_state()
 
     # -- enable / disable sections ---------------------------------------
@@ -2175,26 +2505,98 @@ class App(tk.Tk):
 
     # -- login lights -----------------------------------------------------
     def run_checks(self, reread_env=True):
-        if reread_env:  # pressing "Recheck logins" also re-reads the env file
+        """Look at every login and log in / renew wherever it is needed. Runs at start-up, every
+        6 hours and when 'Recheck logins' is pressed (which also re-reads the env file)."""
+        if self._login_busy:
+            return
+        if reread_env:
             reload_env()
             self.update_availability(announce=True)
+        self._login_busy = True
+        self.recheck_btn.state(["disabled"])
         for key in self.lights:
             self.set_light(key, "wait", "Checking...")
+        for key in self.dots:
+            self.set_dot(key, "wait", "checking...")
+        threading.Thread(target=self._login_manager, args=(reread_env,), daemon=True).start()
 
-        def one(key, fn):
+    def _login_manager(self, force):
+        """Background thread: for each platform check the login and, if one is needed, do it.
+        force=True (the button) ignores the 'tried recently' pause."""
+        for key, name, state_fn, login_fn in (
+                ("ig", "Instagram / Facebook", meta_state, self._meta_login),
+                ("tt", "TikTok", tiktok_state, self._tiktok_login),
+                ("yt", "YouTube", youtube_state, self._youtube_login)):
+            st = self._safe_state(name, state_fn)
+            self._show_state(key, st)
+            if not st.get("login"):
+                continue
+            if not force and time.time() - self._login_tried.get(key, 0) < LOGIN_RETRY_HOURS * 3600:
+                self.log(f"{name}: login needed ({st['reason']}) - tried recently; press 'Recheck logins' to try again.")
+                continue
+            self._login_tried[key] = time.time()
+            self.log(f"{name}: login needed ({st['reason']}) - opening your browser...")
             try:
-                level, short, detail = fn()
-                if (key == "ig" and LOGIN_EXPIRES
-                        and days_until(LOGIN_EXPIRES) <= RENEW_WITHIN_DAYS
-                        and try_renew_login(self.log) == "renewed"):
-                    level, short, detail = fn()  # look again with the renewed login
+                login_fn()
             except Exception as e:  # noqa: BLE001
-                level, short, detail = "warn", "Could not check", f"{key}: {e}"
-            self.after(0, lambda: (self.set_light(key, level, short),
-                                   detail and self.log(detail)))
+                self.log(f"{name}: login FAILED - {e}")
+            self._show_state(key, self._safe_state(name, state_fn))
+        self.after(0, self._login_manager_done)
 
-        for key, fn in (("ig", check_instagram), ("fb", check_facebook)):
-            threading.Thread(target=one, args=(key, fn), daemon=True).start()
+    def _safe_state(self, name, state_fn):
+        try:
+            return state_fn(self.log)
+        except Exception as e:  # noqa: BLE001
+            return {"level": "warn", "text": "Could not check", "detail": f"{name}: {e}"}
+
+    def _show_state(self, key, st):
+        def apply():
+            if key == "ig":
+                self.set_light("ig", st["level"], st["text"])
+                fb = st.get("fb", st)
+                self.set_light("fb", fb["level"], fb["text"])
+                for d in (st.get("detail"), fb.get("detail") if fb is not st else None):
+                    if d:
+                        self.log(d)
+            else:
+                self.set_dot(key, st["level"], st["text"])
+                if st.get("detail"):
+                    self.log(st["detail"])
+        self.after(0, apply)
+
+    def _login_manager_done(self):
+        self._login_busy = False
+        self.recheck_btn.state(["!disabled"])
+        self.update_availability()   # a new login may have switched a platform on
+
+    def _meta_login(self):
+        def choose(linked):
+            page = self._ask_in_main(lambda: self._ask_page(linked))
+            if page is None:
+                raise RuntimeError("Login cancelled.")
+            return page
+        info = run_meta_login(env("FACEBOOK_APP_ID"), env("FACEBOOK_APP_SECRET"),
+                              lambda url, state: meta_wait_for_code(url, state, self.log), choose, self.log)
+        self.log(f"Instagram / Facebook: logged in - Page \"{info['page']}\", Instagram @{info['instagram']}.")
+
+    def _tiktok_login(self):
+        info = run_tiktok_login(
+            env("TIKTOK_CLIENT_KEY"), env("TIKTOK_CLIENT_SECRET"),
+            lambda url, state: oauth_wait_for_code(url, state, self.log, TIKTOK_PORT, "TikTok"), self.log)
+        granted = info["scope"]
+        self.log("TikTok: logged in." + (f" Permissions granted: {granted}." if granted else ""))
+        if granted and "video.publish" not in granted:
+            self.log("TikTok: WARNING - 'video.publish' was not granted, so posting may fail. "
+                     "Check the scopes / products on your TikTok app.")
+
+    def _youtube_login(self):
+        youtube_credentials(self.log, interactive=True, force=True)
+        self.log("YouTube: logged in.")
+
+    def set_dot(self, key, level, text):
+        dot, oval = self.dots[key]
+        dot.itemconfig(oval, fill=STATUS_COLORS[level])
+        self.dot_tips[key].text = f"{'YouTube' if key == 'yt' else 'TikTok'}: {text}"
 
     def set_light(self, key, level, text):
         dot, oval, lbl = self.lights[key]
@@ -2232,9 +2634,9 @@ class App(tk.Tk):
         if is_image and not env("FACEBOOK_PAGE_ID"):
             messagebox.showerror("Facebook not set up",
                                  "FACEBOOK_PAGE_ID is missing in socialpost.env.\n"
-                                 "Press 'Refresh login'.")
+                                 "Press 'Recheck logins'.")
             return None
-        story = is_image or self.ig_type.get() == "Story"
+        ig_mode = "STORIES" if is_image else IG_MODES.get(self.ig_type.get(), "REELS")
         return {
             "media": str(media), "kind": kind,
             "yt": self.yt_on.get(), "tt": self.tt_on.get(), "ig": self.ig_on.get(),
@@ -2249,7 +2651,7 @@ class App(tk.Tk):
             "yt_category": self.youtube_category(),     # the real YouTube category
             "yt_category_id": YT_CATEGORIES.get(self.youtube_category(), "22"),
             "tt_private": self.tt_private.get(),
-            "ig_type": "STORIES" if story else "REELS",
+            "ig_type": ig_mode,
         }
 
     def load_spec(self, spec):
@@ -2270,7 +2672,7 @@ class App(tk.Tk):
         self.ig_desc.set(spec.get("ig_desc", ""))
         self.yt_private.set(bool(spec.get("yt_private")))
         self.tt_private.set(bool(spec.get("tt_private")))
-        self.ig_type.set("Story" if spec.get("ig_type") == "STORIES" else "Reel")
+        self.ig_type.set(IG_CHOICES.get(spec.get("ig_type"), "Post"))
         self.set_thumbnail(spec.get("yt_thumbnail", ""))
         self.refresh_state()
 
@@ -2317,7 +2719,7 @@ class App(tk.Tk):
         name = Path(spec["media"]).name
         answer = messagebox.askyesno(
             "Confirm post",
-            f"Are you sure you wish to post this {spec['kind']} to {n} platform{'s' if n != 1 else ''}?\n\n"
+            f"Are you sure you wish to post this {spec['kind']} to {n} destination{'s' if n != 1 else ''}?\n\n"
             f"  {name}\n\n"
             + "\n".join(f"  - {line}" for line in describe_post(spec))
             + ("\n\nThis is the TEST video. Delete it afterwards." if is_test_video(name) else ""),
@@ -2459,8 +2861,8 @@ class App(tk.Tk):
         if spec.get("ig") and LOGIN_EXPIRES and when > LOGIN_EXPIRES and not messagebox.askyesno(
                 "Login ends before this post",
                 f"Your Instagram/Facebook login ends on {LOGIN_EXPIRES.strftime('%d/%m/%Y')}, "
-                f"before {when.strftime(WHEN_SHOW)}.\n\nSocialPost tries to renew it automatically, "
-                "or you can press 'Refresh login' (about 20 seconds).\n\nSchedule it anyway?"):
+                f"before {when.strftime(WHEN_SHOW)}.\n\nSocialPost renews it automatically (it opens a browser "
+                "login a week before it ends).\n\nSchedule it anyway?"):
             return
         self._edit_when = None
         self.schedule.add(spec, when)
@@ -2481,7 +2883,7 @@ class App(tk.Tk):
 
     def check_schedule(self):
         """Start the next scheduled post that is due."""
-        if self._busy or self._modal:
+        if self._busy or self._modal or self._login_busy:
             return
         now = datetime.now()
         due = self.schedule.due(now)
@@ -2577,7 +2979,7 @@ class App(tk.Tk):
         box = ttk.Frame(panel)
         box.pack(fill="both", expand=True, padx=8)
         tree = ttk.Treeview(box, columns=("when", "file", "to", "status"), show="headings", selectmode="browse")
-        for key, text, width in (("when", "When", 108), ("file", "File", 140), ("to", "To", 88), ("status", "Status", 80)):
+        for key, text, width in (("when", "When", 108), ("file", "File", 140), ("to", "To", 120), ("status", "Status", 80)):
             tree.heading(key, text=text)
             tree.column(key, width=width, minwidth=60, anchor="w", stretch=(key == "file"))
         sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
@@ -2723,34 +3125,66 @@ class App(tk.Tk):
         self.schedule_changed()
 
     # -- Instagram/Facebook login -------------------------------------------
-    def refresh_login(self):
-        """Open the Facebook login helper (get_instagram_token) to renew the login."""
-        if FROZEN:
-            target = BASE_DIR / "get_instagram_token.exe"
-            cmd = [str(target), "--refresh"]
-        else:
-            target = BASE_DIR / "get_instagram_token.py"
-            cmd = [sys.executable, str(target), "--refresh"]
-        if not target.exists():
-            messagebox.showerror("Not found", f"{target.name} is missing. Put it in the same folder as SocialPost.")
-            return
-        if self._login_proc is not None and self._login_proc.poll() is None:
-            return  # already open
-        try:
-            self._login_proc = subprocess.Popen(
-                cmd, cwd=str(BASE_DIR), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
-        except OSError as e:
-            messagebox.showerror("Could not start", str(e))
-            return
-        self.log("Refresh login: approve the Facebook login in your browser...")
-        self.after(2000, self._poll_login)
+    def _ask_in_main(self, fn):
+        """Run fn() on the main thread and wait for the answer (pop-ups asked by the login thread)."""
+        box, done = {}, threading.Event()
 
-    def _poll_login(self):
-        if self._login_proc is not None and self._login_proc.poll() is None:
-            self.after(2000, self._poll_login)
-            return
-        self.log("Refresh login: finished - rechecking logins...")
-        self.run_checks()
+        def run():
+            try:
+                box["v"] = fn()
+            except Exception as e:  # noqa: BLE001
+                box["e"] = e
+            finally:
+                done.set()
+        self.after(0, run)
+        done.wait()
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
+
+    def _modal_window(self, title):
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=XP_BG)
+        win.transient(self)
+        win.resizable(False, False)
+        return win
+
+    def _show_modal(self, win, focus=None):
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
+        win.geometry(f"+{max(x, 0)}+{max(self.winfo_rooty() + 120, 0)}")
+        if focus is not None:
+            focus.focus_set()
+        win.grab_set()
+        self._modal = True
+        try:
+            self.wait_window(win)
+        finally:
+            self._modal = False
+
+    def _ask_page(self, linked):
+        """Pop-up to choose the Facebook Page. Returns the page, or None if cancelled."""
+        win = self._modal_window("Choose your Page")
+        ttk.Label(win, text="Which Page (with its linked Instagram account) should SocialPost post to?",
+                  wraplength=420, justify="left").grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+        names = [f"{p['name']}  (Instagram @{p['instagram_business_account'].get('username', '?')})" for p in linked]
+        var = tk.StringVar(value=names[0])
+        combo = ttk.Combobox(win, textvariable=var, values=names, state="readonly", width=50)
+        combo.grid(row=1, column=0, padx=14, pady=4)
+        result = {}
+
+        def ok(_event=None):
+            result["page"] = linked[names.index(var.get())]
+            win.destroy()
+        row = ttk.Frame(win)
+        row.grid(row=2, column=0, pady=12)
+        ttk.Button(row, text="OK", command=ok).pack(side="left", padx=6)
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self._show_modal(win, combo)
+        return result.get("page")
 
     def _periodic_login(self):
         """The program may stay open for days, so look at the login every 6 hours."""
